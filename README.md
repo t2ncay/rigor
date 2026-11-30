@@ -1,0 +1,114 @@
+***
+
+# Rigor
+
+**Deterministic, strict IEEE-754 GPU compute in C.**
+
+Rigor is a lightweight, zero-bloat Vulkan compute library designed for workloads that require **bit-exact reproducibility**. By leveraging strict IEEE-754 floating-point controls and embedded SPIR-V shaders, Rigor guarantees that your GPU results will match your CPU reference implementations perfectly, eliminating the non-determinism that plagues modern heavy ML frameworks.
+
+## Features
+
+- **Strict IEEE-754 Compliance:** Forces the GPU to use round-to-nearest-even (`shaderRoundingModeRTEFloat32`) and preserve denormals (`shaderDenormPreserveFloat32`), ensuring exact mathematical parity with CPU implementations.
+- **Bit-Exact Guarantee:** Validated by a test suite that compares GPU results byte-for-byte against CPU reference loops. No tolerance windows, no floating-point drift.
+- **Zero-Framework Overhead:** Built directly on raw Vulkan compute APIs. No CUDA, no PyTorch, no massive runtime dependencies.
+- **Static Arena Allocator:** Pre-allocates a single, contiguous, host-visible/coherent `VkBuffer`. All matrices and vectors are sub-allocated from this static slab via `rigor_arena_alloc()`, eliminating runtime allocation overhead and memory fragmentation.
+- **Embedded Shaders:** GLSL compute shaders are compiled to SPIR-V and embedded directly into the C header at build time. No external `.spv` files to manage at runtime.
+
+## Hardware Requirements
+
+Because Rigor demands strict IEEE-754 compliance, it requires a GPU that supports the `VK_KHR_shader_float_controls` extension.
+If initialized with `RIGOR_FLAG_REQUIRE_STRICT_IEEE`, the library will gracefully abort if the hardware cannot guarantee these controls.
+
+## Supported Kernels
+
+Currently, Rigor exposes two highly optimized, deterministic compute kernels:
+
+1. `rigor_vec_add_f32` - Element-wise vector addition (`C = A + B`).
+2. `rigor_matmul_f32` - Tiled matrix multiplication (`C = A × B`).
+
+## Quick Start
+
+### Prerequisites
+
+- [xmake](https://xmake.io/)
+- Vulkan SDK (with `glslc` for shader compilation)
+- C99 compatible compiler (GCC, Clang, or MSVC)
+
+### Build
+
+Rigor uses `xmake` for its build system. To build the static library and the test executable:
+
+```bash
+# Clone the repository
+git clone https://github.com/yourusername/rigor.git
+cd rigor
+
+# Build the project
+xmake build
+
+# Run the bit-exactness test
+xmake run test_hello_gpu
+```
+
+*Note: The build process automatically locates `glslc`, compiles the GLSL shaders in `shaders/`, and generates the `rigor_shaders_spv.h` header via the `before_build` hook in `xmake.lua`.*
+
+## Usage Example
+
+Here is a minimal example of how to use Rigor to compute a 128x128 matrix multiplication and verify it against the CPU.
+
+```c
+#include "rigor.h"
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    RigorContext *ctx = NULL;
+    RigorArena *arena = NULL;
+
+    // 1. Initialize context (enforce strict IEEE-754)
+    if (rigor_init(RIGOR_FLAG_REQUIRE_STRICT_IEEE, &ctx) != RIGOR_OK) {
+        printf("Failed to init Vulkan or hardware lacks strict IEEE-754.\n");
+        return 1;
+    }
+    
+    printf("Device: %s\n", rigor_device_name(ctx));
+
+    // 2. Create a 4 MB static arena
+    rigor_arena_create(ctx, 4 * 1024 * 1024, &arena);
+
+    // 3. Allocate buffers from the arena
+    uint32_t M = 128, N = 128, K = 128;
+    float *A = rigor_arena_alloc(arena, M * K * sizeof(float), 256);
+    float *B = rigor_arena_alloc(arena, K * N * sizeof(float), 256);
+    float *C_gpu = rigor_arena_alloc(arena, M * N * sizeof(float), 256);
+
+    // ... Initialize A and B with data ...
+
+    // 4. Dispatch compute kernel
+    rigor_matmul_f32(ctx, arena, A, B, C_gpu, M, N, K);
+
+    // 5. Cleanup
+    rigor_arena_destroy(arena);
+    rigor_shutdown(ctx);
+    return 0;
+}
+```
+
+## Architecture & Memory Model
+
+Rigor bypasses the complex memory management of modern GPUs by enforcing a strict **Static Arena Model**:
+
+- `rigor_arena_create()` allocates one massive `VkBuffer` mapped directly to host memory (`HOST_VISIBLE | HOST_COHERENT`).
+- `rigor_arena_alloc()` simply bumps a pointer forward and returns a host pointer.
+- Because the memory is host-coherent, the CPU can read the GPU's output immediately without needing explicit `vkMapMemory` or staging buffer copies.
+
+## Testing
+
+The `test_hello_gpu.c` suite runs a rigorous validation:
+
+1. Generates pseudo-random floating-point data on the CPU.
+2. Computes the result on the CPU using standard C loops.
+3. Dispatches the Vulkan compute shader.
+4. Uses `memcmp()` to assert that the GPU output is **byte-for-byte identical** (100% bit-exact) to the CPU output.
+
+If `vec_add_f32` and `matmul_f32` print `BIT-EXACT MATCH`, your hardware and Rigor are in perfect mathematical synchronization.

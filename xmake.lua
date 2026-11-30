@@ -1,0 +1,77 @@
+set_project("rigor")
+set_version("0.1.0")
+set_languages("c99")
+add_rules("mode.debug", "mode.release")
+
+local vk_sdk = os.getenv("VULKAN_SDK") or (os.getenv("USERPROFILE") .. "\\scoop\\apps\\vulkan\\current")
+
+local function find_glslc()
+	local candidates = {
+		"glslc",
+		"glslc.exe",
+		path.join(vk_sdk, "Bin", "glslc.exe"),
+		"C:\\msys64\\mingw64\\bin\\glslc.exe",
+	}
+	for _, bin in ipairs(candidates) do
+		if os.isfile(bin) then
+			return bin
+		end
+	end
+	return "glslc"
+end
+
+target("rigor")
+set_kind("static")
+add_includedirs("include", "build/shaders", { public = true })
+
+if is_plat("windows") then
+	add_includedirs(path.join(vk_sdk, "Include"), { public = true })
+	add_linkdirs(path.join(vk_sdk, "Lib"), { public = true })
+elseif is_plat("mingw") then
+	add_includedirs("C:\\msys64\\mingw64\\include", { public = true })
+	add_linkdirs("C:\\msys64\\mingw64\\bin", { public = true })
+end
+
+add_files("src/*.c")
+add_syslinks("vulkan-1")
+
+before_build(function(target)
+	local root = os.projectdir()
+	local out_dir = path.join(root, "build", "shaders")
+	os.mkdir(out_dir)
+
+	local shaders = {
+		{ name = "kVecAddDetSpv", file = "vec_add_det.comp" },
+		{ name = "kMatmulF32DetSpv", file = "matmul_f32_det.comp" },
+	}
+
+	local glslc = find_glslc()
+	local header_lines = { "#ifndef RIGOR_SHADERS_SPV_H", "#define RIGOR_SHADERS_SPV_H", "#include <stdint.h>\n" }
+
+	for _, s in ipairs(shaders) do
+		local comp = path.join(root, "shaders", s.file)
+		local spv = path.join(out_dir, s.file .. ".spv")
+		assert(os.isfile(comp), "Shader file not found: " .. comp)
+		os.vrunv(glslc, { "-O0", comp, "-o", spv })
+
+		local data = io.readfile(spv, { encoding = "binary" })
+		local words = {}
+		for i = 1, #data, 4 do
+			local b1, b2, b3, b4 = data:byte(i, i + 3)
+			local word = b1 + (b2 * 256) + (b3 * 65536) + (b4 * 16777216)
+			words[#words + 1] = string.format("0x%08x", word)
+		end
+
+		header_lines[#header_lines + 1] =
+			string.format("static const uint32_t %s[] = {\n    %s\n};\n", s.name, table.concat(words, ", "))
+	end
+
+	header_lines[#header_lines + 1] = "#endif /* RIGOR_SHADERS_SPV_H */"
+	io.writefile(path.join(out_dir, "rigor_shaders_spv.h"), table.concat(header_lines, "\n"))
+end)
+
+target("test_hello_gpu")
+set_kind("binary")
+add_deps("rigor")
+add_files("tests/test_hello_gpu.c")
+add_syslinks("vulkan-1")

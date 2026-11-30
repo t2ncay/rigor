@@ -1,0 +1,417 @@
+#include "rigor.h"
+#include "rigor_shaders_spv.h"
+#include <stdlib.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+
+typedef struct {
+  VkShaderModule shader;
+  VkDescriptorSetLayout dsl;
+  VkPipelineLayout layout;
+  VkPipeline pipeline;
+  VkDescriptorPool desc_pool;
+  VkDescriptorSet desc_set;
+} RigorKernel;
+
+struct RigorContext {
+  VkInstance instance;
+  VkPhysicalDevice phys_device;
+  VkDevice device;
+  VkQueue compute_queue;
+  uint32_t queue_family;
+  VkCommandPool cmd_pool;
+  VkCommandBuffer cmd_buf;
+  VkFence fence;
+  char dev_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+  bool strict_ieee;
+
+  /* Cached compute pipelines */
+  RigorKernel kern_vec_add_f32;
+  RigorKernel kern_matmul_f32;
+};
+
+struct RigorArena {
+  RigorContext *ctx;
+  VkBuffer buffer;
+  VkDeviceMemory memory;
+  uint8_t *mapped;
+  size_t capacity;
+  size_t offset;
+};
+
+static uint32_t find_memory_type(VkPhysicalDevice phys, uint32_t filter,
+                                 VkMemoryPropertyFlags props) {
+  VkPhysicalDeviceMemoryProperties mem_props;
+  vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
+  for (uint32_t i = 0; i < mem_props.memoryTypeCount; i++) {
+    if ((filter & (1u << i)) &&
+        (mem_props.memoryTypes[i].propertyFlags & props) == props) {
+      return i;
+    }
+  }
+  return UINT32_MAX;
+}
+
+static RigorStatus kernel_init_3buf(RigorContext *ctx, const uint32_t *spv_code,
+                                    size_t spv_bytes, uint32_t push_const_bytes,
+                                    RigorKernel *out_k) {
+  VkShaderModuleCreateInfo sm_ci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = spv_bytes,
+      .pCode = spv_code};
+  if (vkCreateShaderModule(ctx->device, &sm_ci, NULL, &out_k->shader) !=
+      VK_SUCCESS)
+    return RIGOR_ERR_PIPELINE;
+
+  VkDescriptorSetLayoutBinding bindings[3] = {
+      {.binding = 0,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .descriptorCount = 1,
+       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+      {.binding = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .descriptorCount = 1,
+       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT},
+      {.binding = 2,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .descriptorCount = 1,
+       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT}};
+  VkDescriptorSetLayoutCreateInfo dsl_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 3,
+      .pBindings = bindings};
+  vkCreateDescriptorSetLayout(ctx->device, &dsl_ci, NULL, &out_k->dsl);
+
+  VkPushConstantRange pc_range = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                                  .offset = 0,
+                                  .size = push_const_bytes};
+  VkPipelineLayoutCreateInfo pl_ci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &out_k->dsl,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &pc_range};
+  vkCreatePipelineLayout(ctx->device, &pl_ci, NULL, &out_k->layout);
+
+  VkComputePipelineCreateInfo cp_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = out_k->shader,
+                .pName = "main"},
+      .layout = out_k->layout};
+  if (vkCreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &cp_ci, NULL,
+                               &out_k->pipeline) != VK_SUCCESS)
+    return RIGOR_ERR_PIPELINE;
+
+  VkDescriptorPoolSize pool_size = {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                    .descriptorCount = 3};
+  VkDescriptorPoolCreateInfo dp_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1,
+      .poolSizeCount = 1,
+      .pPoolSizes = &pool_size};
+  vkCreateDescriptorPool(ctx->device, &dp_ci, NULL, &out_k->desc_pool);
+
+  VkDescriptorSetAllocateInfo ds_ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = out_k->desc_pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &out_k->dsl};
+  vkAllocateDescriptorSets(ctx->device, &ds_ai, &out_k->desc_set);
+
+  return RIGOR_OK;
+}
+
+static void kernel_destroy(RigorContext *ctx, RigorKernel *k) {
+  if (!k->pipeline)
+    return;
+  vkDestroyDescriptorPool(ctx->device, k->desc_pool, NULL);
+  vkDestroyPipeline(ctx->device, k->pipeline, NULL);
+  vkDestroyPipelineLayout(ctx->device, k->layout, NULL);
+  vkDestroyDescriptorSetLayout(ctx->device, k->dsl, NULL);
+  vkDestroyShaderModule(ctx->device, k->shader, NULL);
+}
+
+static RigorStatus dispatch_3buf(RigorContext *ctx, RigorKernel *kern,
+                                 RigorArena *arena, const void *a,
+                                 size_t size_a, const void *b, size_t size_b,
+                                 void *c, size_t size_c, const void *push_data,
+                                 uint32_t push_size, uint32_t groups_x,
+                                 uint32_t groups_y, uint32_t groups_z) {
+  VkDescriptorBufferInfo buf_infos[3] = {
+      {.buffer = arena->buffer,
+       .offset = (VkDeviceSize)((const uint8_t *)a - arena->mapped),
+       .range = size_a},
+      {.buffer = arena->buffer,
+       .offset = (VkDeviceSize)((const uint8_t *)b - arena->mapped),
+       .range = size_b},
+      {.buffer = arena->buffer,
+       .offset = (VkDeviceSize)((uint8_t *)c - arena->mapped),
+       .range = size_c}};
+  VkWriteDescriptorSet writes[3] = {
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = kern->desc_set,
+       .dstBinding = 0,
+       .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .pBufferInfo = &buf_infos[0]},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = kern->desc_set,
+       .dstBinding = 1,
+       .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .pBufferInfo = &buf_infos[1]},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = kern->desc_set,
+       .dstBinding = 2,
+       .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+       .pBufferInfo = &buf_infos[2]}};
+  vkUpdateDescriptorSets(ctx->device, 3, writes, 0, NULL);
+
+  vkResetCommandBuffer(ctx->cmd_buf, 0);
+  VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+  vkBeginCommandBuffer(ctx->cmd_buf, &bi);
+  vkCmdBindPipeline(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    kern->pipeline);
+  vkCmdBindDescriptorSets(ctx->cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE,
+                          kern->layout, 0, 1, &kern->desc_set, 0, NULL);
+  vkCmdPushConstants(ctx->cmd_buf, kern->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                     push_size, push_data);
+  vkCmdDispatch(ctx->cmd_buf, groups_x, groups_y, groups_z);
+  vkEndCommandBuffer(ctx->cmd_buf);
+
+  vkResetFences(ctx->device, 1, &ctx->fence);
+  VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                     .commandBufferCount = 1,
+                     .pCommandBuffers = &ctx->cmd_buf};
+  if (vkQueueSubmit(ctx->compute_queue, 1, &si, ctx->fence) != VK_SUCCESS)
+    return RIGOR_ERR_SUBMIT;
+
+  vkWaitForFences(ctx->device, 1, &ctx->fence, VK_TRUE, UINT64_MAX);
+  return RIGOR_OK;
+}
+
+RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
+  RigorContext *ctx = calloc(1, sizeof(RigorContext));
+  if (!ctx)
+    return RIGOR_ERR_OOM;
+
+  VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                           .pApplicationName = "rigor",
+                           .apiVersion = VK_API_VERSION_1_2};
+  VkInstanceCreateInfo inst_ci = {.sType =
+                                      VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                                  .pApplicationInfo = &app};
+  if (vkCreateInstance(&inst_ci, NULL, &ctx->instance) != VK_SUCCESS) {
+    free(ctx);
+    return RIGOR_ERR_NO_VULKAN;
+  }
+
+  uint32_t dev_count = 0;
+  vkEnumeratePhysicalDevices(ctx->instance, &dev_count, NULL);
+  if (dev_count == 0) {
+    vkDestroyInstance(ctx->instance, NULL);
+    free(ctx);
+    return RIGOR_ERR_NO_VULKAN;
+  }
+
+  VkPhysicalDevice *devs = malloc(sizeof(VkPhysicalDevice) * dev_count);
+  vkEnumeratePhysicalDevices(ctx->instance, &dev_count, devs);
+  ctx->phys_device = devs[0];
+  free(devs);
+
+  /* Query device properties and strict IEEE-754 float controls */
+  VkPhysicalDeviceFloatControlsProperties float_ctrl = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+  VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &float_ctrl};
+  vkGetPhysicalDeviceProperties2(ctx->phys_device, &props2);
+
+  strncpy(ctx->dev_name, props2.properties.deviceName,
+          sizeof(ctx->dev_name) - 1);
+
+  ctx->strict_ieee = (float_ctrl.shaderRoundingModeRTEFloat32 == VK_TRUE) &&
+                     (float_ctrl.shaderDenormPreserveFloat32 == VK_TRUE ||
+                      float_ctrl.shaderDenormFlushToZeroFloat32 == VK_TRUE);
+
+  if ((flags & RIGOR_FLAG_REQUIRE_STRICT_IEEE) && !ctx->strict_ieee) {
+    vkDestroyInstance(ctx->instance, NULL);
+    free(ctx);
+    return RIGOR_ERR_NO_STRICT_IEEE;
+  }
+
+  /* Locate a queue family supporting compute operations */
+  uint32_t qf_count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys_device, &qf_count, NULL);
+  VkQueueFamilyProperties *qfs =
+      malloc(sizeof(VkQueueFamilyProperties) * qf_count);
+  vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys_device, &qf_count, qfs);
+
+  ctx->queue_family = UINT32_MAX;
+  for (uint32_t i = 0; i < qf_count; i++) {
+    if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+      ctx->queue_family = i;
+      break;
+    }
+  }
+  free(qfs);
+
+  if (ctx->queue_family == UINT32_MAX) {
+    vkDestroyInstance(ctx->instance, NULL);
+    free(ctx);
+    return RIGOR_ERR_NO_COMPUTE_QUEUE;
+  }
+
+  float prio = 1.0f;
+  VkDeviceQueueCreateInfo q_ci = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueFamilyIndex = ctx->queue_family,
+      .queueCount = 1,
+      .pQueuePriorities = &prio};
+  VkDeviceCreateInfo dev_ci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                               .queueCreateInfoCount = 1,
+                               .pQueueCreateInfos = &q_ci};
+  if (vkCreateDevice(ctx->phys_device, &dev_ci, NULL, &ctx->device) !=
+      VK_SUCCESS) {
+    vkDestroyInstance(ctx->instance, NULL);
+    free(ctx);
+    return RIGOR_ERR_NO_VULKAN;
+  }
+
+  vkGetDeviceQueue(ctx->device, ctx->queue_family, 0, &ctx->compute_queue);
+
+  VkCommandPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .queueFamilyIndex = ctx->queue_family,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+  vkCreateCommandPool(ctx->device, &pool_ci, NULL, &ctx->cmd_pool);
+
+  VkCommandBufferAllocateInfo cb_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = ctx->cmd_pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1};
+  vkAllocateCommandBuffers(ctx->device, &cb_ai, &ctx->cmd_buf);
+
+  VkFenceCreateInfo fence_ci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+  vkCreateFence(ctx->device, &fence_ci, NULL, &ctx->fence);
+
+  /* Precompile and cache compute pipelines */
+  if (kernel_init_3buf(ctx, kVecAddDetSpv, sizeof(kVecAddDetSpv),
+                       sizeof(uint32_t), &ctx->kern_vec_add_f32) != RIGOR_OK ||
+      kernel_init_3buf(ctx, kMatmulF32DetSpv, sizeof(kMatmulF32DetSpv),
+                       sizeof(uint32_t) * 3,
+                       &ctx->kern_matmul_f32) != RIGOR_OK) {
+    rigor_shutdown(ctx);
+    return RIGOR_ERR_PIPELINE;
+  }
+
+  *out_ctx = ctx;
+  return RIGOR_OK;
+}
+
+void rigor_shutdown(RigorContext *ctx) {
+  if (!ctx)
+    return;
+  kernel_destroy(ctx, &ctx->kern_matmul_f32);
+  kernel_destroy(ctx, &ctx->kern_vec_add_f32);
+  if (ctx->fence)
+    vkDestroyFence(ctx->device, ctx->fence, NULL);
+  if (ctx->cmd_pool)
+    vkDestroyCommandPool(ctx->device, ctx->cmd_pool, NULL);
+  if (ctx->device)
+    vkDestroyDevice(ctx->device, NULL);
+  if (ctx->instance)
+    vkDestroyInstance(ctx->instance, NULL);
+  free(ctx);
+}
+
+const char *rigor_device_name(const RigorContext *ctx) { return ctx->dev_name; }
+bool rigor_has_strict_ieee(const RigorContext *ctx) { return ctx->strict_ieee; }
+
+RigorStatus rigor_arena_create(RigorContext *ctx, size_t capacity_bytes,
+                               RigorArena **out_arena) {
+  RigorArena *arena = calloc(1, sizeof(RigorArena));
+  if (!arena)
+    return RIGOR_ERR_OOM;
+  arena->ctx = ctx;
+  arena->capacity = capacity_bytes;
+
+  VkBufferCreateInfo buf_ci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                               .size = capacity_bytes,
+                               .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+  if (vkCreateBuffer(ctx->device, &buf_ci, NULL, &arena->buffer) !=
+      VK_SUCCESS) {
+    free(arena);
+    return RIGOR_ERR_OOM;
+  }
+
+  VkMemoryRequirements req;
+  vkGetBufferMemoryRequirements(ctx->device, arena->buffer, &req);
+  uint32_t mem_idx = find_memory_type(ctx->phys_device, req.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+  VkMemoryAllocateInfo alloc_info = {.sType =
+                                         VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                     .allocationSize = req.size,
+                                     .memoryTypeIndex = mem_idx};
+  if (vkAllocateMemory(ctx->device, &alloc_info, NULL, &arena->memory) !=
+      VK_SUCCESS) {
+    vkDestroyBuffer(ctx->device, arena->buffer, NULL);
+    free(arena);
+    return RIGOR_ERR_OOM;
+  }
+
+  vkBindBufferMemory(ctx->device, arena->buffer, arena->memory, 0);
+  vkMapMemory(ctx->device, arena->memory, 0, capacity_bytes, 0,
+              (void **)&arena->mapped);
+
+  *out_arena = arena;
+  return RIGOR_OK;
+}
+
+void *rigor_arena_alloc(RigorArena *arena, size_t bytes, size_t alignment) {
+  size_t aligned = (arena->offset + (alignment - 1)) & ~(alignment - 1);
+  if (aligned + bytes > arena->capacity)
+    return NULL;
+  void *ptr = arena->mapped + aligned;
+  arena->offset = aligned + bytes;
+  return ptr;
+}
+
+void rigor_arena_reset(RigorArena *arena) { arena->offset = 0; }
+
+void rigor_arena_destroy(RigorArena *arena) {
+  if (!arena)
+    return;
+  vkUnmapMemory(arena->ctx->device, arena->memory);
+  vkFreeMemory(arena->ctx->device, arena->memory, NULL);
+  vkDestroyBuffer(arena->ctx->device, arena->buffer, NULL);
+  free(arena);
+}
+
+RigorStatus rigor_vec_add_f32(RigorContext *ctx, RigorArena *arena,
+                              const float *a, const float *b, float *c,
+                              uint32_t count) {
+  size_t bytes = (size_t)count * sizeof(float);
+  return dispatch_3buf(ctx, &ctx->kern_vec_add_f32, arena, a, bytes, b, bytes,
+                       c, bytes, &count, sizeof(uint32_t), (count + 63u) / 64u,
+                       1, 1);
+}
+
+RigorStatus rigor_matmul_f32(RigorContext *ctx, RigorArena *arena,
+                             const float *a, const float *b, float *c,
+                             uint32_t M, uint32_t N, uint32_t K) {
+  uint32_t dims[3] = {M, N, K};
+  return dispatch_3buf(
+      ctx, &ctx->kern_matmul_f32, arena, a, (size_t)M * K * sizeof(float), b,
+      (size_t)K * N * sizeof(float), c, (size_t)M * N * sizeof(float), dims,
+      sizeof(dims), (N + 15u) / 16u, (M + 15u) / 16u, 1);
+}
