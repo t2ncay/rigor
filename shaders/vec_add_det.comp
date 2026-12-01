@@ -1,4 +1,10 @@
 #version 450
+
+#ifdef RIGOR_FAST
+/* Fast variant: no IEEE constraints. The driver is free to flush denormals
+ * to zero and contract multiply-adds (FMA). Results are NOT bit-exact. */
+#define RIGOR_PRECISE
+#else
 #pragma STDGL invariant(all)
 
 #extension GL_EXT_spirv_intrinsics : require
@@ -9,6 +15,8 @@
 spirv_execution_mode(capabilities = [4464], 4459, 32);
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 spirv_execution_mode(capabilities = [4467], 4462, 32);
+#define RIGOR_PRECISE precise
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -24,7 +32,7 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= params.count) return;
 
-    /* 'precise' emits SPIR-V NoContraction to enforce strict IEEE-754 order */
-    precise float sum = A[idx] + B[idx];
+    /* 'precise' (strict variant) emits SPIR-V NoContraction to block FMA fusion */
+    RIGOR_PRECISE float sum = A[idx] + B[idx];
     C[idx] = sum;
 }

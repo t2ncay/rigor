@@ -1,4 +1,10 @@
 #version 450
+
+#ifdef RIGOR_FAST
+/* Fast variant: no IEEE constraints. The driver is free to flush denormals
+ * to zero and contract multiply-adds (FMA). Results are NOT bit-exact. */
+#define RIGOR_PRECISE
+#else
 #pragma STDGL invariant(all)
 
 #extension GL_EXT_spirv_intrinsics : require
@@ -9,6 +15,8 @@
 spirv_execution_mode(capabilities = [4464], 4459, 32);
 spirv_execution_mode(capabilities = [4466], 4461, 32);
 spirv_execution_mode(capabilities = [4467], 4462, 32);
+#define RIGOR_PRECISE precise
+#endif
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -31,8 +39,8 @@ void main() {
     uint lx  = gl_LocalInvocationID.x;
     uint ly  = gl_LocalInvocationID.y;
 
-    /* 'precise' emits SPIR-V NoContraction to prevent non-deterministic FMA fusion */
-    precise float acc = 0.0;
+    /* 'precise' (strict variant) emits SPIR-V NoContraction to block FMA fusion */
+    RIGOR_PRECISE float acc = 0.0;
 
     uint num_tiles = (dims.K + 15u) / 16u;
     for (uint t = 0u; t < num_tiles; ++t) {
@@ -47,7 +55,7 @@ void main() {
         /* Strict sequential k-order inside the 16x16 tile preserves CPU associativity */
         for (uint k = 0u; k < 16u; ++k) {
             if (t * 16u + k < dims.K) {
-                precise float prod = tileA[ly][k] * tileB[k][lx];
+                RIGOR_PRECISE float prod = tileA[ly][k] * tileB[k][lx];
                 acc = acc + prod;
             }
         }

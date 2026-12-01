@@ -40,9 +40,13 @@ before_build(function(target)
 	local out_dir = path.join(root, "build", "shaders")
 	os.mkdir(out_dir)
 
+	-- Each kernel is built in two variants: a strict IEEE-754 one (deterministic)
+	-- and a fast one (-DRIGOR_FAST: FLTZ + FMA permitted, not bit-exact).
 	local shaders = {
-		{ name = "kVecAddDetSpv", file = "vec_add_det.comp" },
-		{ name = "kMatmulF32DetSpv", file = "matmul_f32_det.comp" },
+		{ name = "kVecAddDetSpv", file = "vec_add_det.comp", fast = false },
+		{ name = "kMatmulF32DetSpv", file = "matmul_f32_det.comp", fast = false },
+		{ name = "kVecAddFastSpv", file = "vec_add_det.comp", fast = true },
+		{ name = "kMatmulF32FastSpv", file = "matmul_f32_det.comp", fast = true },
 	}
 
 	local glslc = find_glslc()
@@ -50,9 +54,16 @@ before_build(function(target)
 
 	for _, s in ipairs(shaders) do
 		local comp = path.join(root, "shaders", s.file)
-		local spv = path.join(out_dir, s.file .. ".spv")
+		local spv = path.join(out_dir, s.name .. ".spv")
 		assert(os.isfile(comp), "Shader file not found: " .. comp)
-		os.vrunv(glslc, { "--target-env=vulkan1.2", "-O0", comp, "-o", spv })
+		local glslc_args = { "--target-env=vulkan1.2", "-O0" }
+		if s.fast then
+			glslc_args[#glslc_args + 1] = "-DRIGOR_FAST"
+		end
+		glslc_args[#glslc_args + 1] = comp
+		glslc_args[#glslc_args + 1] = "-o"
+		glslc_args[#glslc_args + 1] = spv
+		os.vrunv(glslc, glslc_args)
 
 		local data = io.readfile(spv, { encoding = "binary" })
 		local words = {}
@@ -64,11 +75,10 @@ before_build(function(target)
 			words[#words + 1] = string.format("0x%08x", word)
 		end
 
-		-- Guard the core guarantee: the shader must pin denormal preservation,
-		-- signed-zero/Inf/NaN preservation, and round-to-nearest-even. The GLSL
-		-- intrinsics above can be silently dropped by some toolchains, so fail
-		-- the build if the expected OpExecutionMode instructions are absent.
-		local required_modes = {
+		-- Guard both variants. Strict shaders must carry all three float-control
+		-- execution modes (the GLSL intrinsics can be silently dropped by some
+		-- toolchains); fast shaders must carry none of them.
+		local strict_modes = {
 			[4459] = "DenormPreserve",
 			[4461] = "SignedZeroInfNanPreserve",
 			[4462] = "RoundingModeRTE",
@@ -86,10 +96,18 @@ before_build(function(target)
 			end
 			i = i + wc
 		end
-		for mode, name in pairs(required_modes) do
-			assert(found_modes[mode], string.format(
-				"Shader '%s' is missing required execution mode %s (%d). " ..
-				"IEEE-754 determinism would not be guaranteed.", s.file, name, mode))
+		if s.fast then
+			for mode, name in pairs(strict_modes) do
+				assert(not found_modes[mode], string.format(
+					"Fast shader '%s' unexpectedly contains strict execution mode " ..
+					"%s (%d).", s.file, name, mode))
+			end
+		else
+			for mode, name in pairs(strict_modes) do
+				assert(found_modes[mode], string.format(
+					"Shader '%s' is missing required execution mode %s (%d). " ..
+					"IEEE-754 determinism would not be guaranteed.", s.file, name, mode))
+			end
 		end
 
 		header_lines[#header_lines + 1] =

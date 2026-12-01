@@ -149,5 +149,44 @@ int main(void) {
   free(mc_cpu);
   rigor_arena_destroy(arena);
   rigor_shutdown(ctx);
+
+  /* 3. Fast mode: no IEEE constraints (FLTZ + FMA permitted), NOT bit-exact */
+  {
+    RigorContext *fast_ctx = NULL;
+    if (rigor_init(RIGOR_FLAG_FAST, &fast_ctx) == RIGOR_OK) {
+      printf("fast_mode   : ENABLED on %s (is_fast=%d, strict=%d)\n",
+             rigor_device_name(fast_ctx), rigor_is_fast(fast_ctx) ? 1 : 0,
+             rigor_has_strict_ieee(fast_ctx) ? 1 : 0);
+      RigorArena *fast_arena = NULL;
+      rigor_arena_create(fast_ctx, 1024 * 1024, &fast_arena);
+      const uint32_t FN = 1024;
+      float *fa = rigor_arena_alloc(fast_arena, FN * sizeof(float), 256);
+      float *fb = rigor_arena_alloc(fast_arena, FN * sizeof(float), 256);
+      float *fc = rigor_arena_alloc(fast_arena, FN * sizeof(float), 256);
+      float fref[1024];
+      for (uint32_t i = 0; i < FN; i++) {
+        fa[i] = (float)i * 0.5f + 1.0f;
+        fb[i] = (float)(FN - i) * 0.25f - 2.0f;
+        fref[i] = fa[i] + fb[i];
+      }
+      rigor_vec_add_f32(fast_ctx, fast_arena, fa, fb, fc, FN);
+      printf("fast_vec_add: %s\n",
+             memcmp(fc, fref, sizeof(fref)) == 0 ? "MATCH" : "MISMATCH");
+      rigor_arena_destroy(fast_arena);
+      rigor_shutdown(fast_ctx);
+    } else {
+      printf("fast_mode   : UNAVAILABLE\n");
+    }
+  }
+
+  /* 4. FAST and REQUIRE_STRICT_IEEE are mutually exclusive */
+  {
+    RigorContext *bad = NULL;
+    RigorStatus rst =
+        rigor_init(RIGOR_FLAG_FAST | RIGOR_FLAG_REQUIRE_STRICT_IEEE, &bad);
+    printf("fast+strict : %s\n",
+           rst == RIGOR_ERR_INVALID_FLAGS ? "REJECTED" : "UNEXPECTED");
+  }
+
   return 0;
 }

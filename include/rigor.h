@@ -16,12 +16,19 @@ typedef enum {
   RIGOR_ERR_NO_STRICT_IEEE = -3,
   RIGOR_ERR_OOM = -4,
   RIGOR_ERR_PIPELINE = -5,
-  RIGOR_ERR_SUBMIT = -6
+  RIGOR_ERR_SUBMIT = -6,
+  RIGOR_ERR_INVALID_FLAGS = -7
 } RigorStatus;
 
 typedef enum {
   RIGOR_FLAG_NONE = 0,
-  RIGOR_FLAG_REQUIRE_STRICT_IEEE = 1 << 0
+  /* Pick only devices that guarantee RTE + denorm-preserve + signed-zero/NaN
+   * preserve; kernels are bit-exact against the CPU. */
+  RIGOR_FLAG_REQUIRE_STRICT_IEEE = 1 << 0,
+  /* Use kernels with no IEEE constraints: the driver may flush denormals to
+   * zero and contract multiply-adds (FMA). Faster, but NOT bit-exact.
+   * Mutually exclusive with RIGOR_FLAG_REQUIRE_STRICT_IEEE. */
+  RIGOR_FLAG_FAST = 1 << 1
 } RigorFlags;
 
 typedef struct RigorContext RigorContext;
@@ -32,6 +39,7 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx);
 void rigor_shutdown(RigorContext *ctx);
 const char *rigor_device_name(const RigorContext *ctx);
 bool rigor_has_strict_ieee(const RigorContext *ctx);
+bool rigor_is_fast(const RigorContext *ctx);
 
 /* Static @bounded arena (single VkBuffer + HOST_COHERENT slab) */
 RigorStatus rigor_arena_create(RigorContext *ctx, size_t capacity_bytes,

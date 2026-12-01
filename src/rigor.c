@@ -24,10 +24,13 @@ struct RigorContext {
   VkFence fence;
   char dev_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
   bool strict_ieee;
+  bool fast;
 
-  /* Cached compute pipelines */
+  /* Cached compute pipelines (only one variant is initialized per context) */
   RigorKernel kern_vec_add_f32;
   RigorKernel kern_matmul_f32;
+  RigorKernel kern_vec_add_f32_fast;
+  RigorKernel kern_matmul_f32_fast;
 };
 
 struct RigorArena {
@@ -266,9 +269,13 @@ static RigorStatus dispatch_3buf(RigorContext *ctx, RigorKernel *kern,
 }
 
 RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
+  if ((flags & RIGOR_FLAG_REQUIRE_STRICT_IEEE) && (flags & RIGOR_FLAG_FAST))
+    return RIGOR_ERR_INVALID_FLAGS;
+
   RigorContext *ctx = calloc(1, sizeof(RigorContext));
   if (!ctx)
     return RIGOR_ERR_OOM;
+  ctx->fast = (flags & RIGOR_FLAG_FAST) != 0;
 
   VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
                            .pApplicationName = "rigor",
@@ -298,10 +305,11 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
   vkEnumeratePhysicalDevices(ctx->instance, &dev_count, devs);
 
   /* Pick the best usable device. A usable device must expose a compute queue
-   * and support Vulkan 1.2 (required by the float-control execution modes).
-   * Under RIGOR_FLAG_REQUIRE_STRICT_IEEE only devices that actually support
-   * RTE + denorm-preserve + signed-zero/Inf/NaN preserve are considered. */
-  bool require_strict = (flags & RIGOR_FLAG_REQUIRE_STRICT_IEEE) != 0;
+   * and support Vulkan 1.2. Non-fast contexts run the strict kernels, whose
+   * execution modes require RTE + denorm-preserve + signed-zero/Inf/NaN
+   * preserve, so only devices exposing all three controls are considered.
+   * Fast contexts impose no float-control requirement. */
+  bool require_strict = !ctx->fast;
   bool have_choice = false;
   int best_score = -1;
   VkPhysicalDevice best_dev = VK_NULL_HANDLE;
@@ -340,8 +348,7 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
   if (!have_choice) {
     vkDestroyInstance(ctx->instance, NULL);
     free(ctx);
-    return require_strict ? RIGOR_ERR_NO_STRICT_IEEE
-                          : RIGOR_ERR_NO_COMPUTE_QUEUE;
+    return ctx->fast ? RIGOR_ERR_NO_COMPUTE_QUEUE : RIGOR_ERR_NO_STRICT_IEEE;
   }
 
   ctx->phys_device = best_dev;
@@ -384,12 +391,23 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
   VkFenceCreateInfo fence_ci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
   vkCreateFence(ctx->device, &fence_ci, NULL, &ctx->fence);
 
-  /* Precompile and cache compute pipelines */
-  if (kernel_init_3buf(ctx, kVecAddDetSpv, sizeof(kVecAddDetSpv),
-                       sizeof(uint32_t), &ctx->kern_vec_add_f32) != RIGOR_OK ||
-      kernel_init_3buf(ctx, kMatmulF32DetSpv, sizeof(kMatmulF32DetSpv),
-                       sizeof(uint32_t) * 3,
-                       &ctx->kern_matmul_f32) != RIGOR_OK) {
+  /* Precompile and cache the pipelines for the selected variant */
+  RigorStatus kst;
+  if (ctx->fast) {
+    kst = kernel_init_3buf(ctx, kVecAddFastSpv, sizeof(kVecAddFastSpv),
+                           sizeof(uint32_t), &ctx->kern_vec_add_f32_fast);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kMatmulF32FastSpv, sizeof(kMatmulF32FastSpv),
+                             sizeof(uint32_t) * 3,
+                             &ctx->kern_matmul_f32_fast);
+  } else {
+    kst = kernel_init_3buf(ctx, kVecAddDetSpv, sizeof(kVecAddDetSpv),
+                           sizeof(uint32_t), &ctx->kern_vec_add_f32);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kMatmulF32DetSpv, sizeof(kMatmulF32DetSpv),
+                             sizeof(uint32_t) * 3, &ctx->kern_matmul_f32);
+  }
+  if (kst != RIGOR_OK) {
     rigor_shutdown(ctx);
     return RIGOR_ERR_PIPELINE;
   }
@@ -401,6 +419,8 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
 void rigor_shutdown(RigorContext *ctx) {
   if (!ctx)
     return;
+  kernel_destroy(ctx, &ctx->kern_matmul_f32_fast);
+  kernel_destroy(ctx, &ctx->kern_vec_add_f32_fast);
   kernel_destroy(ctx, &ctx->kern_matmul_f32);
   kernel_destroy(ctx, &ctx->kern_vec_add_f32);
   if (ctx->fence)
@@ -416,6 +436,7 @@ void rigor_shutdown(RigorContext *ctx) {
 
 const char *rigor_device_name(const RigorContext *ctx) { return ctx->dev_name; }
 bool rigor_has_strict_ieee(const RigorContext *ctx) { return ctx->strict_ieee; }
+bool rigor_is_fast(const RigorContext *ctx) { return ctx->fast; }
 
 RigorStatus rigor_arena_create(RigorContext *ctx, size_t capacity_bytes,
                                RigorArena **out_arena) {
@@ -484,17 +505,20 @@ RigorStatus rigor_vec_add_f32(RigorContext *ctx, RigorArena *arena,
                               const float *a, const float *b, float *c,
                               uint32_t count) {
   size_t bytes = (size_t)count * sizeof(float);
-  return dispatch_3buf(ctx, &ctx->kern_vec_add_f32, arena, a, bytes, b, bytes,
-                       c, bytes, &count, sizeof(uint32_t), (count + 63u) / 64u,
-                       1, 1);
+  RigorKernel *k =
+      ctx->fast ? &ctx->kern_vec_add_f32_fast : &ctx->kern_vec_add_f32;
+  return dispatch_3buf(ctx, k, arena, a, bytes, b, bytes, c, bytes, &count,
+                       sizeof(uint32_t), (count + 63u) / 64u, 1, 1);
 }
 
 RigorStatus rigor_matmul_f32(RigorContext *ctx, RigorArena *arena,
                              const float *a, const float *b, float *c,
                              uint32_t M, uint32_t N, uint32_t K) {
   uint32_t dims[3] = {M, N, K};
-  return dispatch_3buf(
-      ctx, &ctx->kern_matmul_f32, arena, a, (size_t)M * K * sizeof(float), b,
-      (size_t)K * N * sizeof(float), c, (size_t)M * N * sizeof(float), dims,
-      sizeof(dims), (N + 15u) / 16u, (M + 15u) / 16u, 1);
+  RigorKernel *k =
+      ctx->fast ? &ctx->kern_matmul_f32_fast : &ctx->kern_matmul_f32;
+  return dispatch_3buf(ctx, k, arena, a, (size_t)M * K * sizeof(float), b,
+                       (size_t)K * N * sizeof(float), c,
+                       (size_t)M * N * sizeof(float), dims, sizeof(dims),
+                       (N + 15u) / 16u, (M + 15u) / 16u, 1);
 }
