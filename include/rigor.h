@@ -17,7 +17,8 @@ typedef enum {
   RIGOR_ERR_OOM = -4,
   RIGOR_ERR_PIPELINE = -5,
   RIGOR_ERR_SUBMIT = -6,
-  RIGOR_ERR_INVALID_FLAGS = -7
+  RIGOR_ERR_INVALID_FLAGS = -7,
+  RIGOR_ERR_INVALID_ARG = -8
 } RigorStatus;
 
 typedef enum {
@@ -41,10 +42,21 @@ const char *rigor_device_name(const RigorContext *ctx);
 bool rigor_has_strict_ieee(const RigorContext *ctx);
 bool rigor_is_fast(const RigorContext *ctx);
 
-/* Static @bounded arena (single VkBuffer + HOST_COHERENT slab) */
+/* Non-fatal availability probe (init + shutdown internally). */
+RigorStatus rigor_probe(RigorFlags flags);
+bool rigor_is_available(RigorFlags flags);
+
+/* Bump arena (HOST_VISIBLE | HOST_COHERENT). The fixed variant never grows;
+ * the growable variant appends slabs on demand. Frame marks are cumulative
+ * bump-byte totals and must be rewound in LIFO order. */
 RigorStatus rigor_arena_create(RigorContext *ctx, size_t capacity_bytes,
                                RigorArena **out_arena);
+RigorStatus rigor_arena_create_growable(RigorContext *ctx, size_t slab_bytes,
+                                        RigorArena **out_arena);
 void *rigor_arena_alloc(RigorArena *arena, size_t bytes, size_t alignment);
+size_t rigor_arena_mark(const RigorArena *arena);
+void rigor_arena_rewind(RigorArena *arena, size_t mark);
+size_t rigor_arena_used(const RigorArena *arena);
 void rigor_arena_reset(RigorArena *arena);
 void rigor_arena_destroy(RigorArena *arena);
 
@@ -62,3 +74,7 @@ RigorStatus rigor_matmul_f32(RigorContext *ctx, RigorArena *arena,
 #endif
 
 #endif /* RIGOR_H */
+
+#ifdef RIGOR_IMPLEMENTATION
+#include "rigor_impl.h"
+#endif

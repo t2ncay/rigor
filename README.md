@@ -12,7 +12,8 @@ Rigor is a lightweight, zero-bloat Vulkan compute library designed for workloads
 - **Bit-Exact Guarantee:** Validated by a test suite that compares GPU results byte-for-byte against CPU reference loops. No tolerance windows, no floating-point drift.
 - **Optional Fast Mode:** `RIGOR_FLAG_FAST` selects a separate kernel variant with no IEEE constraints, allowing denormal flush-to-zero and FMA contraction for maximum throughput. Fast mode is explicitly **not** bit-exact; the strict kernel remains the default.
 - **Zero-Framework Overhead:** Built directly on raw Vulkan compute APIs. No CUDA, no PyTorch, no massive runtime dependencies.
-- **Static Arena Allocator:** Pre-allocates a single, contiguous, host-visible/coherent `VkBuffer`. All matrices and vectors are sub-allocated from this static slab via `rigor_arena_alloc()`, eliminating runtime allocation overhead and memory fragmentation.
+- **Bump Arena Allocator:** Buffers are sub-allocated from host-visible/coherent slabs via `rigor_arena_alloc()`. The arena can be fixed-size or **growable** (`rigor_arena_create_growable`) and supports LIFO frame marks (`rigor_arena_mark` / `rigor_arena_rewind`), eliminating per-allocation overhead and memory fragmentation.
+- **Header-Only, No Link Dependency:** The library ships as a small header set (`rigor.h` + `rigor_impl.h`) with a minimal Vulkan ABI (`rigor_vk_min.h`) and a **dynamic loader** (`rigor_vk_load.h`). It needs no Vulkan SDK headers at compile time and no `-lvulkan` at link time — the loader is opened at runtime.
 - **Embedded Shaders:** GLSL compute shaders are compiled to SPIR-V and embedded directly into the C header at build time. No external `.spv` files to manage at runtime.
 
 ## Hardware Requirements
@@ -35,7 +36,8 @@ Currently, Rigor exposes two highly optimized, deterministic compute kernels:
 ### Prerequisites
 
 - [xmake](https://xmake.io/)
-- Vulkan SDK (with `glslc` for shader compilation)
+- Vulkan SDK with `glslc` (build-time shader compilation only — consumers of the
+  library need neither Vulkan SDK headers nor a `-lvulkan` link)
 - C99 compatible compiler (GCC, Clang, or MSVC)
 
 ### Build
@@ -52,9 +54,17 @@ xmake build
 
 # Run the bit-exactness test
 xmake run test_hello_gpu
+
+# Run the M0 infrastructure tests
+xmake run test_arena_mark
+xmake run test_loader_fallback
+xmake run test_amalgam
+
+# Stage the vendorable header-only set (after a build)
+xmake lua scripts/amalgamate.lua
 ```
 
-*Note: The build process automatically locates `glslc`, compiles the GLSL shaders in `shaders/` with `--target-env=vulkan1.2`, verifies that the required float-control execution modes are present in the generated SPIR-V (failing the build otherwise), and embeds them into `rigor_shaders_spv.h` via the `before_build` hook in `xmake.lua`.*
+*Note: The build process automatically locates `glslc`, compiles the GLSL shaders in `shaders/` with `--target-env=vulkan1.2`, verifies that the required float-control execution modes are present in the generated SPIR-V (failing the build otherwise), and embeds them into `rigor_shaders_spv.h` via the `before_build` hook in `xmake.lua`. The library itself has no Vulkan link dependency: `rigor_vk_load.h` opens the system loader at runtime.*
 
 ## Usage Example
 
@@ -100,11 +110,12 @@ int main(void) {
 
 ## Architecture & Memory Model
 
-Rigor bypasses the complex memory management of modern GPUs by enforcing a strict **Static Arena Model**:
+Rigor bypasses the complex memory management of modern GPUs with a **bump-arena model**:
 
-- `rigor_arena_create()` allocates one massive `VkBuffer` mapped directly to host memory (`HOST_VISIBLE | HOST_COHERENT`).
-- `rigor_arena_alloc()` simply bumps a pointer forward and returns a host pointer.
-- Because the memory is host-coherent, the CPU can read the GPU's output immediately without needing explicit `vkMapMemory` or staging buffer copies.
+- `rigor_arena_create()` allocates one slab; `rigor_arena_create_growable()` appends slabs on demand. Slabs are `HOST_VISIBLE | HOST_COHERENT` `VkBuffer`s mapped directly to host memory.
+- `rigor_arena_alloc()` bumps a pointer forward and returns a host pointer. Operands in different slabs are resolved to their own buffers at dispatch time.
+- `rigor_arena_mark()` / `rigor_arena_rewind()` provide cheap LIFO frame marks, so scoped allocations can be released in one call.
+- Because the memory is host-coherent, the CPU can read the GPU's output immediately without explicit staging buffer copies.
 
 ## Testing
 

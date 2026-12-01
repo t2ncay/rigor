@@ -22,18 +22,14 @@ end
 
 target("rigor")
 set_kind("static")
+-- The library is self-contained: it uses include/rigor_vk_min.h (a minimal
+-- Vulkan ABI) and loads the Vulkan loader at runtime. No Vulkan SDK include
+-- path and no -lvulkan link are required.
 add_includedirs("include", "build/shaders", { public = true })
-
-if is_plat("windows") then
-	add_includedirs(path.join(vk_sdk, "Include"), { public = true })
-	add_linkdirs(path.join(vk_sdk, "Lib"), { public = true })
-elseif is_plat("mingw") then
-	add_includedirs("C:\\msys64\\mingw64\\include", { public = true })
-	add_linkdirs("C:\\msys64\\mingw64\\bin", { public = true })
-end
-
 add_files("src/*.c")
-add_syslinks("vulkan-1")
+if is_plat("linux") then
+	add_syslinks("dl")
+end
 
 before_build(function(target)
 	local root = os.projectdir()
@@ -122,4 +118,25 @@ target("test_hello_gpu")
 set_kind("binary")
 add_deps("rigor")
 add_files("tests/test_hello_gpu.c")
-add_syslinks("vulkan-1")
+
+target("test_arena_mark")
+set_kind("binary")
+add_deps("rigor")
+add_files("tests/test_arena_mark.c")
+
+target("test_loader_fallback")
+set_kind("binary")
+add_deps("rigor")
+add_files("tests/test_loader_fallback.c")
+
+-- Amalgamated consumer: defines RIGOR_IMPLEMENTATION and includes rigor.h, so it
+-- never links librigor (the archive is simply not pulled). Proves the vendored
+-- header-only path builds with no Vulkan SDK headers and no -lvulkan.
+target("test_amalgam")
+set_kind("binary")
+add_deps("rigor")
+add_files("tests/test_amalgam.c")
+
+-- The vendorable header set is staged with:
+--     xmake lua scripts/amalgamate.lua
+-- (Run `xmake build` first so build/shaders/rigor_shaders_spv.h exists.)
