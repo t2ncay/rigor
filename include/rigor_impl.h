@@ -45,9 +45,21 @@ struct RigorContext {
   /* Cached compute pipelines (only one variant is initialized per context) */
   RigorKernel kern_vec_add_f32;
   RigorKernel kern_matmul_f32;
+  RigorKernel kern_elementwise_f32;
+  RigorKernel kern_reduce_sum_f32;
+  RigorKernel kern_copy_slice_f32;
   RigorKernel kern_vec_add_f32_fast;
   RigorKernel kern_matmul_f32_fast;
+  RigorKernel kern_elementwise_f32_fast;
+  RigorKernel kern_reduce_sum_f32_fast;
+  RigorKernel kern_copy_slice_f32_fast;
 };
+
+typedef struct {
+  uint32_t count;
+  uint32_t op;
+  float scalar;
+} RigorElementwiseParams;
 
 typedef struct RigorSlab {
   VkBuffer buffer;
@@ -469,12 +481,38 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
       kst = kernel_init_3buf(ctx, kMatmulF32FastSpv, sizeof(kMatmulF32FastSpv),
                              sizeof(uint32_t) * 3,
                              &ctx->kern_matmul_f32_fast);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kElementwiseF32FastSpv,
+                             sizeof(kElementwiseF32FastSpv),
+                             sizeof(RigorElementwiseParams),
+                             &ctx->kern_elementwise_f32_fast);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kReduceSumF32FastSpv,
+                             sizeof(kReduceSumF32FastSpv), sizeof(uint32_t),
+                             &ctx->kern_reduce_sum_f32_fast);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kCopySliceF32FastSpv,
+                             sizeof(kCopySliceF32FastSpv), sizeof(uint32_t),
+                             &ctx->kern_copy_slice_f32_fast);
   } else {
     kst = kernel_init_3buf(ctx, kVecAddDetSpv, sizeof(kVecAddDetSpv),
                            sizeof(uint32_t), &ctx->kern_vec_add_f32);
     if (kst == RIGOR_OK)
       kst = kernel_init_3buf(ctx, kMatmulF32DetSpv, sizeof(kMatmulF32DetSpv),
                              sizeof(uint32_t) * 3, &ctx->kern_matmul_f32);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kElementwiseF32DetSpv,
+                             sizeof(kElementwiseF32DetSpv),
+                             sizeof(RigorElementwiseParams),
+                             &ctx->kern_elementwise_f32);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kReduceSumF32DetSpv,
+                             sizeof(kReduceSumF32DetSpv), sizeof(uint32_t),
+                             &ctx->kern_reduce_sum_f32);
+    if (kst == RIGOR_OK)
+      kst = kernel_init_3buf(ctx, kCopySliceF32DetSpv,
+                             sizeof(kCopySliceF32DetSpv), sizeof(uint32_t),
+                             &ctx->kern_copy_slice_f32);
   }
   if (kst != RIGOR_OK) {
     rigor_shutdown(ctx);
@@ -488,8 +526,14 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
 void rigor_shutdown(RigorContext *ctx) {
   if (!ctx)
     return;
+  kernel_destroy(ctx, &ctx->kern_copy_slice_f32_fast);
+  kernel_destroy(ctx, &ctx->kern_reduce_sum_f32_fast);
+  kernel_destroy(ctx, &ctx->kern_elementwise_f32_fast);
   kernel_destroy(ctx, &ctx->kern_matmul_f32_fast);
   kernel_destroy(ctx, &ctx->kern_vec_add_f32_fast);
+  kernel_destroy(ctx, &ctx->kern_copy_slice_f32);
+  kernel_destroy(ctx, &ctx->kern_reduce_sum_f32);
+  kernel_destroy(ctx, &ctx->kern_elementwise_f32);
   kernel_destroy(ctx, &ctx->kern_matmul_f32);
   kernel_destroy(ctx, &ctx->kern_vec_add_f32);
   if (ctx->fence)
@@ -720,6 +764,8 @@ RigorStatus rigor_vec_add_f32(RigorContext *ctx, RigorArena *arena,
 RigorStatus rigor_matmul_f32(RigorContext *ctx, RigorArena *arena,
                              const float *a, const float *b, float *c,
                              uint32_t M, uint32_t N, uint32_t K) {
+  if (M == 0 || N == 0 || K == 0)
+    return RIGOR_OK;
   uint32_t dims[3] = {M, N, K};
   RigorKernel *k =
       ctx->fast ? &ctx->kern_matmul_f32_fast : &ctx->kern_matmul_f32;
@@ -727,6 +773,46 @@ RigorStatus rigor_matmul_f32(RigorContext *ctx, RigorArena *arena,
                        (size_t)K * N * sizeof(float), c,
                        (size_t)M * N * sizeof(float), dims, sizeof(dims),
                        (N + 15u) / 16u, (M + 15u) / 16u, 1);
+}
+
+RigorStatus rigor_elementwise_f32(RigorContext *ctx, RigorArena *arena,
+                                  RigorElementwiseOp op, const float *a,
+                                  const float *b, float *c, float scalar,
+                                  uint32_t count) {
+  if (count == 0)
+    return RIGOR_OK;
+  size_t bytes = (size_t)count * sizeof(float);
+  RigorKernel *k = ctx->fast ? &ctx->kern_elementwise_f32_fast
+                             : &ctx->kern_elementwise_f32;
+  RigorElementwiseParams params = {count, (uint32_t)op, scalar};
+  return dispatch_3buf(ctx, k, arena, a, bytes, b, bytes, c, bytes, &params,
+                       (uint32_t)sizeof(params), (count + 63u) / 64u, 1, 1);
+}
+
+RigorStatus rigor_reduce_sum_f32(RigorContext *ctx, RigorArena *arena,
+                                 const float *in, float *out, uint32_t count) {
+  if (count == 0) {
+    *out = 0.0f;
+    return RIGOR_OK;
+  }
+  size_t bytes = (size_t)count * sizeof(float);
+  RigorKernel *k =
+      ctx->fast ? &ctx->kern_reduce_sum_f32_fast : &ctx->kern_reduce_sum_f32;
+  return dispatch_3buf(ctx, k, arena, in, bytes, in, bytes, out, sizeof(float),
+                       &count, (uint32_t)sizeof(count), 1, 1, 1);
+}
+
+RigorStatus rigor_copy_slice_f32(RigorContext *ctx, RigorArena *arena,
+                                 float *dst, const float *src,
+                                 uint32_t src_offset, uint32_t count) {
+  if (count == 0)
+    return RIGOR_OK;
+  size_t bytes = (size_t)count * sizeof(float);
+  const float *s = src + src_offset;
+  RigorKernel *k =
+      ctx->fast ? &ctx->kern_copy_slice_f32_fast : &ctx->kern_copy_slice_f32;
+  return dispatch_3buf(ctx, k, arena, s, bytes, s, bytes, dst, bytes, &count,
+                       (uint32_t)sizeof(count), (count + 63u) / 64u, 1, 1);
 }
 
 #endif /* RIGOR_IMPL_H */

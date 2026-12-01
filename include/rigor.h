@@ -61,9 +61,34 @@ void rigor_arena_reset(RigorArena *arena);
 void rigor_arena_destroy(RigorArena *arena);
 
 /* Deterministic compute kernels (strict IEEE-754, zero contraction) */
+typedef enum {
+  RIGOR_EW_ADD = 0,
+  RIGOR_EW_SUB = 1,
+  RIGOR_EW_MUL = 2,
+  RIGOR_EW_SCALE = 3,
+  RIGOR_EW_RELU = 4,
+  RIGOR_EW_FILL = 5
+} RigorElementwiseOp;
+
 RigorStatus rigor_vec_add_f32(RigorContext *ctx, RigorArena *arena,
                               const float *a, const float *b, float *c,
                               uint32_t count);
+
+/* Generic elementwise kernel. `scalar` is used by SCALE and FILL. Unused
+ * operands may alias one another (e.g. pass `c` for `a` and `b` on FILL). */
+RigorStatus rigor_elementwise_f32(RigorContext *ctx, RigorArena *arena,
+                                  RigorElementwiseOp op, const float *a,
+                                  const float *b, float *c, float scalar,
+                                  uint32_t count);
+
+/* Sequential reduction into a single-element output (CPU-order, deterministic). */
+RigorStatus rigor_reduce_sum_f32(RigorContext *ctx, RigorArena *arena,
+                                 const float *in, float *out, uint32_t count);
+
+/* dst[i] = src[src_offset + i] for i in [0, count). */
+RigorStatus rigor_copy_slice_f32(RigorContext *ctx, RigorArena *arena,
+                                 float *dst, const float *src,
+                                 uint32_t src_offset, uint32_t count);
 
 RigorStatus rigor_matmul_f32(RigorContext *ctx, RigorArena *arena,
                              const float *a, const float *b, float *c,

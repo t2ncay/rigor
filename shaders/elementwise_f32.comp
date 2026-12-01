@@ -1,0 +1,52 @@
+#version 450
+
+#ifdef RIGOR_FAST
+/* Fast variant: no IEEE constraints (FLTZ + FMA permitted), not bit-exact. */
+#define RIGOR_PRECISE
+#else
+#pragma STDGL invariant(all)
+
+#extension GL_EXT_spirv_intrinsics : require
+/* Pin IEEE-754 float behavior so GPU results are bit-identical to CPU:
+ *   DenormPreserve           (mode 4459, capability 4464)
+ *   SignedZeroInfNanPreserve (mode 4461, capability 4466)
+ *   RoundingModeRTE          (mode 4462, capability 4467) */
+spirv_execution_mode(capabilities = [4464], 4459, 32);
+spirv_execution_mode(capabilities = [4466], 4461, 32);
+spirv_execution_mode(capabilities = [4467], 4462, 32);
+#define RIGOR_PRECISE precise
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer BufA { float A[]; };
+layout(std430, binding = 1) readonly  buffer BufB { float B[]; };
+layout(std430, binding = 2) writeonly buffer BufC { float C[]; };
+
+layout(push_constant) uniform Params {
+    uint  count;
+    uint  op;      /* 0 add, 1 sub, 2 mul, 3 scale, 4 relu, 5 fill */
+    float scalar;
+} params;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= params.count) return;
+
+    RIGOR_PRECISE float result;
+    if (params.op == 0u) {
+        result = A[idx] + B[idx];
+    } else if (params.op == 1u) {
+        result = A[idx] - B[idx];
+    } else if (params.op == 2u) {
+        result = A[idx] * B[idx];
+    } else if (params.op == 3u) {
+        result = A[idx] * params.scalar;
+    } else if (params.op == 4u) {
+        float v = A[idx];
+        result = v > 0.0 ? v : 0.0;
+    } else {
+        result = params.scalar;
+    }
+    C[idx] = result;
+}

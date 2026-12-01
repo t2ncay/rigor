@@ -26,10 +26,16 @@ Every context needs a **Vulkan 1.2** device with a compute queue. How the device
 
 ## Supported Kernels
 
-Currently, Rigor exposes two highly optimized, deterministic compute kernels:
+Currently, Rigor exposes these deterministic Float32 compute kernels:
 
 1. `rigor_vec_add_f32` - Element-wise vector addition (`C = A + B`).
-2. `rigor_matmul_f32` - Tiled matrix multiplication (`C = A × B`).
+2. `rigor_elementwise_f32` - Add/sub/mul/scale/relu/fill via one op-coded kernel.
+3. `rigor_reduce_sum_f32` - Sequential, CPU-order reduction into one element.
+4. `rigor_copy_slice_f32` - Copy `src[offset .. offset+n)` into `dst`.
+5. `rigor_matmul_f32` - Tiled matrix multiplication (`C = A × B`).
+
+Each kernel is built in both a strict IEEE-754 variant and a fast variant
+(`RIGOR_FLAG_FAST`), selected per context.
 
 ## Quick Start
 
@@ -55,7 +61,8 @@ xmake build
 # Run the bit-exactness test
 xmake run test_hello_gpu
 
-# Run the M0 infrastructure tests
+# Run the infrastructure + kernel tests
+xmake run test_kernels
 xmake run test_arena_mark
 xmake run test_loader_fallback
 xmake run test_amalgam

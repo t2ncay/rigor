@@ -9,27 +9,34 @@ family, reductions/copies, and matmul.
 `device_backend()` returns `"vulkan"`; a forced no-loader run warns and falls
 back to CPU.
 
+**Status: Rigor side done; Vyne integration pending.** Rigor now ships the
+elementwise/reduce/copy kernels and API (`test_kernels` green). The reference
+Vyne glue lives in `integrations/vyne/` (`vdevice_vulkan.h` + instructions).
+The remaining work is applying that in a `t2ncay/vyne` checkout and running the
+`gpu_elementwise`/`gpu_matmul` examples there.
+
 ## Work items
 
 ### Rigor kernels (Float32)
-- [ ] Generic elementwise shader (op-code push constant): add/sub/mul/scale/relu/fill.
-- [ ] `reduce_sum` (deterministic fixed tree; documented as not CPU-bit-identical).
-- [ ] `copy_slice` (memcpy on host-coherent memory for MVP).
-- [ ] Reuse existing `matmul_f32`.
-- [ ] Strict + `-DRIGOR_FAST` variants via the existing build hook and
+- [x] Generic elementwise shader (op-code push constant): add/sub/mul/scale/relu/fill.
+- [x] `reduce_sum` (sequential CPU-order accumulation, so strict mode is
+      bit-exact against a naive host loop).
+- [x] `copy_slice`.
+- [x] Reuse existing `matmul_f32`.
+- [x] Strict + `-DRIGOR_FAST` variants via the existing build hook and
       execution-mode validation.
 
 ### Rigor C API
-- [ ] `rigor_elementwise_f32(ctx, arena, op, a, b, c, count)` plus thin
-      wrappers (`rigor_add_f32`, …).
-- [ ] `rigor_reduce_sum_f32`, `rigor_copy_slice_f32`.
-- [ ] Dispatch through the growable arena/resolver from M0.
+- [x] `rigor_elementwise_f32(ctx, arena, op, a, b, c, scalar, count)`.
+- [x] `rigor_reduce_sum_f32`, `rigor_copy_slice_f32`.
+- [x] Dispatch through the growable arena/resolver from M0.
+- [x] `test_kernels` covers every op against CPU loops.
 
-### Vyne runtime
+### Vyne runtime (pending t2ncay/vyne checkout)
 - [ ] Add backend id `2` and a frame mark in `vdevice.h` (see
       [diff appendix](appendix-vdevice-diff.md)).
-- [ ] `vdevice_vulkan.h`: dynamic init, `vyne_vulkan_alloc`, arena mark/rewind,
-      sync, and wrappers for the M1 kernels.
+- [x] Reference `vdevice_vulkan.h` delivered in `integrations/vyne/` (dynamic
+      init, alloc, arena mark/rewind, sync, M1 kernel wrappers).
 - [ ] Vulkan falls into the CPU loop for anything not yet accelerated — correct
       by construction because memory is host-mapped.
 - [ ] `device_backend()` reports `"vulkan"`; `device_available()` reflects the

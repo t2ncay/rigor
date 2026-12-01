@@ -24,7 +24,7 @@ back to CPU. These milestones turn it into a real backend.
 | ID | Milestone | Status | Exit criterion | Depends on |
 |----|-----------|--------|----------------|------------|
 | [M0](M0-foundation.md) | Vendoring foundation | ✅ done | Rigor amalgam runs via a dynamically loaded Vulkan loader with a growable, frame-marked arena; CPU fallback when no loader | — |
-| [M1](M1-backend-mvp.md) | Backend MVP | ⏳ next | `gpu_elementwise.vy` and `gpu_matmul.vy` run on `@device<vulkan>`; `device_backend() == "vulkan"`; no link flags | M0 |
+| [M1](M1-backend-mvp.md) | Backend MVP | 🟡 rigor side done | `gpu_elementwise.vy` and `gpu_matmul.vy` run on `@device<vulkan>`; `device_backend() == "vulkan"`; no link flags | M0 |
 | [M2](M2-training-surface.md) | Full training surface | ⏳ | SRCNN/ESPCN device graphs pass on Vulkan (f32); all 20 intrinsics execute | M1 |
 | [M3](M3-hardening.md) | Hardening | ⏳ | Determinism modes, perf table, f64 policy, docs, CI matrix | M2 |
 

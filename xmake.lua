@@ -41,8 +41,14 @@ before_build(function(target)
 	local shaders = {
 		{ name = "kVecAddDetSpv", file = "vec_add_det.comp", fast = false },
 		{ name = "kMatmulF32DetSpv", file = "matmul_f32_det.comp", fast = false },
+		{ name = "kElementwiseF32DetSpv", file = "elementwise_f32.comp", fast = false },
+		{ name = "kReduceSumF32DetSpv", file = "reduce_sum_f32.comp", fast = false },
+		{ name = "kCopySliceF32DetSpv", file = "copy_slice_f32.comp", fast = false },
 		{ name = "kVecAddFastSpv", file = "vec_add_det.comp", fast = true },
 		{ name = "kMatmulF32FastSpv", file = "matmul_f32_det.comp", fast = true },
+		{ name = "kElementwiseF32FastSpv", file = "elementwise_f32.comp", fast = true },
+		{ name = "kReduceSumF32FastSpv", file = "reduce_sum_f32.comp", fast = true },
+		{ name = "kCopySliceF32FastSpv", file = "copy_slice_f32.comp", fast = true },
 	}
 
 	local glslc = find_glslc()
@@ -118,6 +124,11 @@ target("test_hello_gpu")
 set_kind("binary")
 add_deps("rigor")
 add_files("tests/test_hello_gpu.c")
+
+target("test_kernels")
+set_kind("binary")
+add_deps("rigor")
+add_files("tests/test_kernels.c")
 
 target("test_arena_mark")
 set_kind("binary")
