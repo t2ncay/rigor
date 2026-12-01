@@ -52,6 +52,76 @@ static uint32_t find_memory_type(VkPhysicalDevice phys, uint32_t filter,
   return UINT32_MAX;
 }
 
+static bool api_supports_vulkan_1_2(uint32_t api_version) {
+  return VK_API_VERSION_MAJOR(api_version) > 1 ||
+         (VK_API_VERSION_MAJOR(api_version) == 1 &&
+          VK_API_VERSION_MINOR(api_version) >= 2);
+}
+
+static uint32_t find_compute_queue_family(VkPhysicalDevice phys) {
+  uint32_t count = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, NULL);
+  if (count == 0)
+    return UINT32_MAX;
+
+  VkQueueFamilyProperties *qfs = malloc(sizeof(*qfs) * count);
+  if (!qfs)
+    return UINT32_MAX;
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, qfs);
+
+  uint32_t family = UINT32_MAX;
+  for (uint32_t i = 0; i < count; i++) {
+    if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
+      family = i;
+      break;
+    }
+  }
+  free(qfs);
+  return family;
+}
+
+static VkPhysicalDeviceFloatControlsProperties
+query_float_controls(VkPhysicalDevice phys,
+                     VkPhysicalDeviceProperties *out_props) {
+  VkPhysicalDeviceFloatControlsProperties fc = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
+  VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &fc};
+  vkGetPhysicalDeviceProperties2(phys, &props2);
+  if (out_props)
+    *out_props = props2.properties;
+  return fc;
+}
+
+/* Strict mode requires all three controls to match a CPU: round-to-nearest-
+ * even, denormal preservation, and signed-zero/Inf/NaN preservation. */
+static bool float_controls_strict(
+    const VkPhysicalDeviceFloatControlsProperties *fc) {
+  return fc->shaderRoundingModeRTEFloat32 == VK_TRUE &&
+         fc->shaderDenormPreserveFloat32 == VK_TRUE &&
+         fc->shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE;
+}
+
+static int device_score(const VkPhysicalDeviceProperties *props, bool strict) {
+  int score = 0;
+  switch (props->deviceType) {
+  case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+    score += 1000;
+    break;
+  case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+    score += 100;
+    break;
+  case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+    score += 10;
+    break;
+  default:
+    break;
+  }
+  if (strict)
+    score += 50;
+  return score;
+}
+
 static RigorStatus kernel_init_3buf(RigorContext *ctx, const uint32_t *spv_code,
                                     size_t spv_bytes, uint32_t push_const_bytes,
                                     RigorKernel *out_k) {
@@ -220,52 +290,65 @@ RigorStatus rigor_init(RigorFlags flags, RigorContext **out_ctx) {
   }
 
   VkPhysicalDevice *devs = malloc(sizeof(VkPhysicalDevice) * dev_count);
-  vkEnumeratePhysicalDevices(ctx->instance, &dev_count, devs);
-  ctx->phys_device = devs[0];
-  free(devs);
-
-  /* Query device properties and strict IEEE-754 float controls */
-  VkPhysicalDeviceFloatControlsProperties float_ctrl = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
-  VkPhysicalDeviceProperties2 props2 = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-      .pNext = &float_ctrl};
-  vkGetPhysicalDeviceProperties2(ctx->phys_device, &props2);
-
-  strncpy(ctx->dev_name, props2.properties.deviceName,
-          sizeof(ctx->dev_name) - 1);
-
-  ctx->strict_ieee = (float_ctrl.shaderRoundingModeRTEFloat32 == VK_TRUE) &&
-                     (float_ctrl.shaderDenormPreserveFloat32 == VK_TRUE ||
-                      float_ctrl.shaderDenormFlushToZeroFloat32 == VK_TRUE);
-
-  if ((flags & RIGOR_FLAG_REQUIRE_STRICT_IEEE) && !ctx->strict_ieee) {
+  if (!devs) {
     vkDestroyInstance(ctx->instance, NULL);
     free(ctx);
-    return RIGOR_ERR_NO_STRICT_IEEE;
+    return RIGOR_ERR_OOM;
   }
+  vkEnumeratePhysicalDevices(ctx->instance, &dev_count, devs);
 
-  /* Locate a queue family supporting compute operations */
-  uint32_t qf_count = 0;
-  vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys_device, &qf_count, NULL);
-  VkQueueFamilyProperties *qfs =
-      malloc(sizeof(VkQueueFamilyProperties) * qf_count);
-  vkGetPhysicalDeviceQueueFamilyProperties(ctx->phys_device, &qf_count, qfs);
+  /* Pick the best usable device. A usable device must expose a compute queue
+   * and support Vulkan 1.2 (required by the float-control execution modes).
+   * Under RIGOR_FLAG_REQUIRE_STRICT_IEEE only devices that actually support
+   * RTE + denorm-preserve + signed-zero/Inf/NaN preserve are considered. */
+  bool require_strict = (flags & RIGOR_FLAG_REQUIRE_STRICT_IEEE) != 0;
+  bool have_choice = false;
+  int best_score = -1;
+  VkPhysicalDevice best_dev = VK_NULL_HANDLE;
+  VkPhysicalDeviceProperties best_props;
+  VkPhysicalDeviceFloatControlsProperties best_fc;
+  uint32_t best_family = UINT32_MAX;
 
-  ctx->queue_family = UINT32_MAX;
-  for (uint32_t i = 0; i < qf_count; i++) {
-    if (qfs[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-      ctx->queue_family = i;
-      break;
+  for (uint32_t i = 0; i < dev_count; i++) {
+    VkPhysicalDeviceProperties props;
+    VkPhysicalDeviceFloatControlsProperties fc =
+        query_float_controls(devs[i], &props);
+
+    if (!api_supports_vulkan_1_2(props.apiVersion))
+      continue;
+
+    uint32_t family = find_compute_queue_family(devs[i]);
+    if (family == UINT32_MAX)
+      continue;
+
+    bool strict = float_controls_strict(&fc);
+    if (require_strict && !strict)
+      continue;
+
+    int score = device_score(&props, strict);
+    if (score > best_score) {
+      best_score = score;
+      best_dev = devs[i];
+      best_props = props;
+      best_fc = fc;
+      best_family = family;
+      have_choice = true;
     }
   }
-  free(qfs);
+  free(devs);
 
-  if (ctx->queue_family == UINT32_MAX) {
+  if (!have_choice) {
     vkDestroyInstance(ctx->instance, NULL);
     free(ctx);
-    return RIGOR_ERR_NO_COMPUTE_QUEUE;
+    return require_strict ? RIGOR_ERR_NO_STRICT_IEEE
+                          : RIGOR_ERR_NO_COMPUTE_QUEUE;
   }
+
+  ctx->phys_device = best_dev;
+  ctx->queue_family = best_family;
+  ctx->strict_ieee = float_controls_strict(&best_fc);
+  strncpy(ctx->dev_name, best_props.deviceName, sizeof(ctx->dev_name) - 1);
+  ctx->dev_name[sizeof(ctx->dev_name) - 1] = '\0';
 
   float prio = 1.0f;
   VkDeviceQueueCreateInfo q_ci = {

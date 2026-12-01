@@ -1,4 +1,6 @@
 #include "rigor.h"
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +20,11 @@ static void cpu_matmul_f32(const float *a, const float *b, float *c, uint32_t M,
 
 int main(void) {
   RigorContext *ctx = NULL;
-  RigorStatus st = rigor_init(RIGOR_FLAG_NONE, &ctx);
+  RigorStatus st = rigor_init(RIGOR_FLAG_REQUIRE_STRICT_IEEE, &ctx);
+  if (st == RIGOR_ERR_NO_STRICT_IEEE) {
+    printf("SKIP: no device exposes strict IEEE-754 float controls\n");
+    return 0;
+  }
   if (st != RIGOR_OK) {
     printf("rigor_init failed: %d\n", st);
     return 1;
@@ -47,6 +53,77 @@ int main(void) {
   printf("vec_add_f32 : %s\n", memcmp(vc_gpu, vc_cpu, sizeof(vc_cpu)) == 0
                                    ? "BIT-EXACT MATCH"
                                    : "MISMATCH");
+
+  /* 1b. Denormals must be preserved, not flushed to zero */
+  {
+    const uint32_t E = 256;
+    float *da = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float *db = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float *dc_gpu = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float dc_cpu[256];
+    for (uint32_t i = 0; i < E; i++) {
+      da[i] = FLT_MIN * 0.5f;  /* subnormal */
+      db[i] = FLT_MIN * 0.25f; /* subnormal */
+      dc_cpu[i] = da[i] + db[i];
+    }
+    rigor_vec_add_f32(ctx, arena, da, db, dc_gpu, E);
+    printf("denormals   : %s\n", memcmp(dc_gpu, dc_cpu, sizeof(dc_cpu)) == 0
+                                     ? "BIT-EXACT MATCH"
+                                     : "MISMATCH");
+  }
+
+  /* 1c. Round-to-nearest-even tie: 1.0 + 1.5*2^-23 differs from round-toward-zero */
+  {
+    const uint32_t E = 256;
+    float *ta = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float *tb = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float *tc_gpu = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float tc_cpu[256];
+    for (uint32_t i = 0; i < E; i++) {
+      ta[i] = 1.0f;
+      tb[i] = 0x1.8p-23f; /* exactly 1.5 ULP above 1.0 -> RTE tie */
+      tc_cpu[i] = ta[i] + tb[i];
+    }
+    rigor_vec_add_f32(ctx, arena, ta, tb, tc_gpu, E);
+    printf("rte_tie     : %s\n", memcmp(tc_gpu, tc_cpu, sizeof(tc_cpu)) == 0
+                                     ? "BIT-EXACT MATCH"
+                                     : "MISMATCH");
+  }
+
+  /* 1d. Signed zero: (-0.0) + (+0.0) == (+0.0) */
+  {
+    const uint32_t E = 256;
+    float *za = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float *zb = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float *zc_gpu = rigor_arena_alloc(arena, E * sizeof(float), 256);
+    float zc_cpu[256];
+    for (uint32_t i = 0; i < E; i++) {
+      za[i] = -0.0f;
+      zb[i] = 0.0f;
+      zc_cpu[i] = za[i] + zb[i];
+    }
+    rigor_vec_add_f32(ctx, arena, za, zb, zc_gpu, E);
+    printf("signed_zero : %s\n", memcmp(zc_gpu, zc_cpu, sizeof(zc_cpu)) == 0
+                                     ? "BIT-EXACT MATCH"
+                                     : "MISMATCH");
+  }
+
+  /* 1e. Infinities and NaN must survive the operation */
+  {
+    float *ia = rigor_arena_alloc(arena, 3 * sizeof(float), 256);
+    float *ib = rigor_arena_alloc(arena, 3 * sizeof(float), 256);
+    float *ic_gpu = rigor_arena_alloc(arena, 3 * sizeof(float), 256);
+    ia[0] = INFINITY;
+    ib[0] = 0.0f;
+    ia[1] = -INFINITY;
+    ib[1] = 0.0f;
+    ia[2] = NAN;
+    ib[2] = 1.0f;
+    rigor_vec_add_f32(ctx, arena, ia, ib, ic_gpu, 3);
+    int ok = isinf(ic_gpu[0]) && ic_gpu[0] > 0.0f && isinf(ic_gpu[1]) &&
+             ic_gpu[1] < 0.0f && isnan(ic_gpu[2]);
+    printf("inf_nan     : %s\n", ok ? "PRESERVED" : "MISMATCH");
+  }
 
   /* 2. Test tiled matmul_f32 (128x128) */
   rigor_arena_reset(arena);

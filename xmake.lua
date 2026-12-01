@@ -52,14 +52,44 @@ before_build(function(target)
 		local comp = path.join(root, "shaders", s.file)
 		local spv = path.join(out_dir, s.file .. ".spv")
 		assert(os.isfile(comp), "Shader file not found: " .. comp)
-		os.vrunv(glslc, { "-O0", comp, "-o", spv })
+		os.vrunv(glslc, { "--target-env=vulkan1.2", "-O0", comp, "-o", spv })
 
 		local data = io.readfile(spv, { encoding = "binary" })
 		local words = {}
+		local u32 = {}
 		for i = 1, #data, 4 do
 			local b1, b2, b3, b4 = data:byte(i, i + 3)
 			local word = b1 + (b2 * 256) + (b3 * 65536) + (b4 * 16777216)
+			u32[#u32 + 1] = word
 			words[#words + 1] = string.format("0x%08x", word)
+		end
+
+		-- Guard the core guarantee: the shader must pin denormal preservation,
+		-- signed-zero/Inf/NaN preservation, and round-to-nearest-even. The GLSL
+		-- intrinsics above can be silently dropped by some toolchains, so fail
+		-- the build if the expected OpExecutionMode instructions are absent.
+		local required_modes = {
+			[4459] = "DenormPreserve",
+			[4461] = "SignedZeroInfNanPreserve",
+			[4462] = "RoundingModeRTE",
+		}
+		local found_modes = {}
+		local i = 6 -- skip the 5-word SPIR-V header
+		while i <= #u32 do
+			local opcode = u32[i] & 0xffff
+			local wc = u32[i] >> 16
+			if wc == 0 then
+				break
+			end
+			if opcode == 16 and wc == 4 then -- OpExecutionMode
+				found_modes[u32[i + 2]] = true
+			end
+			i = i + wc
+		end
+		for mode, name in pairs(required_modes) do
+			assert(found_modes[mode], string.format(
+				"Shader '%s' is missing required execution mode %s (%d). " ..
+				"IEEE-754 determinism would not be guaranteed.", s.file, name, mode))
 		end
 
 		header_lines[#header_lines + 1] =

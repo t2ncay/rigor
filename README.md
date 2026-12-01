@@ -8,7 +8,7 @@ Rigor is a lightweight, zero-bloat Vulkan compute library designed for workloads
 
 ## Features
 
-- **Strict IEEE-754 Compliance:** Forces the GPU to use round-to-nearest-even (`shaderRoundingModeRTEFloat32`) and preserve denormals (`shaderDenormPreserveFloat32`), ensuring exact mathematical parity with CPU implementations.
+- **Strict IEEE-754 Compliance:** Every kernel is compiled with the SPIR-V execution modes `RoundingModeRTE`, `DenormPreserve`, and `SignedZeroInfNanPreserve` for 32-bit floats, ensuring exact mathematical parity with CPU implementations — including denormals, rounding ties, signed zeros, infinities, and NaN propagation. Flush-to-zero is explicitly rejected.
 - **Bit-Exact Guarantee:** Validated by a test suite that compares GPU results byte-for-byte against CPU reference loops. No tolerance windows, no floating-point drift.
 - **Zero-Framework Overhead:** Built directly on raw Vulkan compute APIs. No CUDA, no PyTorch, no massive runtime dependencies.
 - **Static Arena Allocator:** Pre-allocates a single, contiguous, host-visible/coherent `VkBuffer`. All matrices and vectors are sub-allocated from this static slab via `rigor_arena_alloc()`, eliminating runtime allocation overhead and memory fragmentation.
@@ -16,8 +16,8 @@ Rigor is a lightweight, zero-bloat Vulkan compute library designed for workloads
 
 ## Hardware Requirements
 
-Because Rigor demands strict IEEE-754 compliance, it requires a GPU that supports the `VK_KHR_shader_float_controls` extension.
-If initialized with `RIGOR_FLAG_REQUIRE_STRICT_IEEE`, the library will gracefully abort if the hardware cannot guarantee these controls.
+Because Rigor demands strict IEEE-754 compliance, it requires a **Vulkan 1.2** device (the float-control execution modes are core in SPIR-V 1.4 / Vulkan 1.2) that supports `shaderRoundingModeRTEFloat32`, `shaderDenormPreserveFloat32`, and `shaderSignedZeroInfNanPreserveFloat32`.
+When initialized with `RIGOR_FLAG_REQUIRE_STRICT_IEEE`, Rigor scores all physical devices and only selects one that supports all three controls; if none qualify it returns `RIGOR_ERR_NO_STRICT_IEEE`.
 
 ## Supported Kernels
 
@@ -50,7 +50,7 @@ xmake build
 xmake run test_hello_gpu
 ```
 
-*Note: The build process automatically locates `glslc`, compiles the GLSL shaders in `shaders/`, and generates the `rigor_shaders_spv.h` header via the `before_build` hook in `xmake.lua`.*
+*Note: The build process automatically locates `glslc`, compiles the GLSL shaders in `shaders/` with `--target-env=vulkan1.2`, verifies that the required float-control execution modes are present in the generated SPIR-V (failing the build otherwise), and embeds them into `rigor_shaders_spv.h` via the `before_build` hook in `xmake.lua`.*
 
 ## Usage Example
 
@@ -106,9 +106,9 @@ Rigor bypasses the complex memory management of modern GPUs by enforcing a stric
 
 The `test_hello_gpu.c` suite runs a rigorous validation:
 
-1. Generates pseudo-random floating-point data on the CPU.
+1. Generates pseudo-random floating-point data plus targeted IEEE-754 edge cases (subnormals, rounding ties, signed zero, Inf/NaN) on the CPU.
 2. Computes the result on the CPU using standard C loops.
 3. Dispatches the Vulkan compute shader.
 4. Uses `memcmp()` to assert that the GPU output is **byte-for-byte identical** (100% bit-exact) to the CPU output.
 
-If `vec_add_f32` and `matmul_f32` print `BIT-EXACT MATCH`, your hardware and Rigor are in perfect mathematical synchronization.
+If every kernel prints `BIT-EXACT MATCH`, your hardware and Rigor are in perfect mathematical synchronization.
